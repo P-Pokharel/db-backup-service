@@ -9,9 +9,11 @@
 //! | `AuthUser`    | the above, and no pending forced password change         |
 //! | `AdminUser`   | the above, and the user is an admin                      |
 //!
-//! Use `AuthUser` for "viewer can see this" routes, `AdminUser` for anything
-//! that changes data. `SessionUser` is only for the few routes a user with a
-//! temporary password still needs (me, change password, logout).
+//! Use `AuthUser` for "viewer can see this" routes and for routes where a user
+//! acts on their own account (e.g. editing their profile), `AdminUser` for
+//! anything else that changes data. `SessionUser` is only for the few routes a
+//! user with a temporary password still needs (me, change password, logout).
+
 
 use super::token;
 use crate::{error::AppError, state::AppState, time, users::User};
@@ -76,11 +78,10 @@ impl FromRequestParts<AppState> for SessionUser {
     }
 }
 
-impl FromRequestParts<AppState> for AuthUser {
-    type Rejection = AppError;
+impl TryFrom<User> for AuthUser {
+    type Error = AppError;
 
-    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, AppError> {
-        let SessionUser { user, .. } = SessionUser::from_request_parts(parts, state).await?;
+    fn try_from(user: User) -> Result<Self, AppError> {
         if user.must_change_password {
             return Err(AppError::PasswordChangeRequired);
         }
@@ -88,14 +89,32 @@ impl FromRequestParts<AppState> for AuthUser {
     }
 }
 
-impl FromRequestParts<AppState> for AdminUser {
-    type Rejection = AppError;
+impl TryFrom<User> for AdminUser {
+    type Error = AppError;
 
-    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, AppError> {
-        let AuthUser(user) = AuthUser::from_request_parts(parts, state).await?;
+    fn try_from(user: User) -> Result<Self, AppError> {
+        let AuthUser(user) = AuthUser::try_from(user)?;
         if !user.is_admin {
             return Err(AppError::Forbidden);
         }
         Ok(AdminUser(user))
+    }
+}
+
+impl FromRequestParts<AppState> for AuthUser {
+    type Rejection = AppError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, AppError> {
+        let SessionUser { user, .. } = SessionUser::from_request_parts(parts, state).await?;
+        AuthUser::try_from(user)
+    }
+}
+
+impl FromRequestParts<AppState> for AdminUser {
+    type Rejection = AppError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, AppError> {
+        let SessionUser { user, .. } = SessionUser::from_request_parts(parts, state).await?;
+        AdminUser::try_from(user)
     }
 }

@@ -151,25 +151,37 @@ pub struct ChangePasswordRequest {
 }
 
 /// `POST /api/auth/password`: any user changes their own password.
-///
-/// Clears `must_change_password` and logs out every *other* session of this
-/// user (e.g. a stolen token), keeping the one making this request.
 pub async fn change_password(
     State(state): State<AppState>,
     session: SessionUser,
     Json(req): Json<ChangePasswordRequest>,
 ) -> AppResult<StatusCode> {
-    password::validate(&req.new_password)?;
-    if req.new_password == req.current_password {
+    change_own_password(&state, &session, req.current_password, req.new_password).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Changes the password of the user making the request, after checking
+/// their current one.
+///
+/// Clears `must_change_password` and logs out every *other* session of this
+/// user (e.g. a stolen token), keeping the one making this request.
+async fn change_own_password(
+    state: &AppState,
+    session: &SessionUser,
+    current_password: String,
+    new_password: String,
+) -> AppResult<()> {
+    password::validate(&new_password)?;
+    if new_password == current_password {
         return Err(AppError::BadRequest(
             "new password must be different from the current one".into(),
         ));
     }
-    if !password::verify(req.current_password, Some(session.user.password_hash.clone())).await? {
+    if !password::verify(current_password, Some(session.user.password_hash.clone())).await? {
         return Err(AppError::BadRequest("current password is incorrect".into()));
     }
 
-    let new_hash = password::hash(req.new_password).await?;
+    let new_hash = password::hash(new_password).await?;
     let now = time::now();
     let user_id = session.user.id;
 
@@ -193,5 +205,5 @@ pub async fn change_password(
     audit::record(&mut tx, Some(user_id), "user.password_change", Some(("user", user_id)), None).await?;
     tx.commit().await?;
 
-    Ok(StatusCode::NO_CONTENT)
+    Ok(())
 }

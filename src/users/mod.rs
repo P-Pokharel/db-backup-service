@@ -3,14 +3,14 @@ mod handlers;
 use crate::state::AppState;
 use axum::{
     Router,
-    routing::{get, put},
+    routing::{get, patch, put},
 };
 use serde::{Deserialize, Serialize};
 
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/users", get(handlers::list).post(handlers::create))
-        .route("/users/{id}", get(handlers::get_one).patch(handlers::update))
+        .route("/users/{id}", patch(handlers::update))
         .route("/users/{id}/password", put(handlers::reset_password))
 }
 
