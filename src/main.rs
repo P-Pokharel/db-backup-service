@@ -1,21 +1,35 @@
 mod audit;
 mod auth;
+mod backup;
 mod bootstrap;
 mod config;
+mod connections;
+mod crypto;
 mod error;
+mod jobs;
+mod notify;
+mod patch;
 mod state;
 mod time;
 mod users;
+mod validate;
 
 use axum::{Router, routing::get};
+use backup::{Runner, encryption::BackupEncryption};
 use config::Config;
+use crypto::MasterKey;
 use sqlx::{
     SqlitePool,
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions},
 };
 use state::AppState;
 use std::{str::FromStr, sync::Arc, time::Duration};
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use tracing_subscriber::EnvFilter;
+
+/// How long running backups get to stop and record their result after a
+/// shutdown signal. Keep it under Docker's stop timeout (10s by default).
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(8);
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -25,35 +39,90 @@ async fn main() -> anyhow::Result<()> {
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")))
         .init();
 
-    let config = Config::from_env()?;
+    let config = Arc::new(Config::from_env()?);
+    let master_key = MasterKey::from_env()?;
+    let encryption = BackupEncryption::from_env()?;
+    tracing::info!(
+        backup_dir = %config.backup.dir.display(),
+        encryption = %encryption.describe(),
+        max_concurrent = config.backup.max_concurrent,
+        timeout_min = config.backup.timeout.as_secs() / 60,
+        "backup settings"
+    );
 
     let opts = SqliteConnectOptions::from_str(&config.database_url)?
         .create_if_missing(true)
         .foreign_keys(true)
-        .journal_mode(SqliteJournalMode::Wal);
+        .journal_mode(SqliteJournalMode::Wal)
+        // The scheduler, backups and the API all write; wait for the lock
+        // instead of failing with "database is locked".
+        .busy_timeout(Duration::from_secs(10));
     let db = SqlitePoolOptions::new().connect_with(opts).await?;
 
     sqlx::migrate!("./migrations").run(&db).await?;
     bootstrap::ensure_first_admin(&db).await?;
     spawn_expired_session_cleanup(db.clone());
+    backup::prepare(&db, &config.backup).await?;
+
+    // Background work (scheduler, running backups, retention, emails) is
+    // tracked so shutdown can wait for it to record its results.
+    let shutdown = CancellationToken::new();
+    let tracker = TaskTracker::new();
+    let runner = Runner::new(
+        db.clone(),
+        config.clone(),
+        master_key.clone(),
+        encryption,
+        tracker.clone(),
+        shutdown.clone(),
+    );
+    tracker.spawn(backup::scheduler::run(db.clone(), runner.clone(), shutdown.clone()));
+    tracker.spawn(backup::retention::run(db.clone(), config.backup.dir.clone(), shutdown.clone()));
+    match &config.smtp {
+        Some(smtp) => {
+            let mailer = notify::Mailer::new(smtp)?;
+            tracing::info!(host = %smtp.host, port = smtp.port, "failure emails enabled");
+            tracker.spawn(notify::run(db.clone(), mailer, shutdown.clone()));
+        }
+        None => tracing::warn!("SMTP_HOST is not set: failed backups will only be logged, not emailed"),
+    }
 
     let state = AppState {
         db,
-        config: Arc::new(config),
+        config: config.clone(),
+        master_key,
+        runner,
     };
 
     let api = Router::new()
         .route("/health", get(|| async { "ok" }))
         .merge(auth::router())
-        .merge(users::router());
-    let app = Router::new().nest("/api", api).with_state(state.clone());
+        .merge(users::router())
+        .merge(connections::router())
+        .merge(jobs::router());
+    let app = Router::new().nest("/api", api).with_state(state);
 
-    let listener = tokio::net::TcpListener::bind(state.config.bind_addr).await?;
-    tracing::info!("listening on http://{}", state.config.bind_addr);
+    tokio::spawn({
+        let shutdown = shutdown.clone();
+        async move {
+            shutdown_signal().await;
+            shutdown.cancel();
+        }
+    });
+
+    let listener = tokio::net::TcpListener::bind(config.bind_addr).await?;
+    tracing::info!("listening on http://{}", config.bind_addr);
     axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
+        .with_graceful_shutdown(shutdown.clone().cancelled_owned())
         .await?;
 
+    // The HTTP server has stopped; let background work finish recording.
+    shutdown.cancel();
+    tracker.close();
+    if tokio::time::timeout(SHUTDOWN_GRACE, tracker.wait()).await.is_err() {
+        tracing::warn!("background tasks did not stop in time; interrupted backups are marked failed at next start");
+    }
+    tracing::info!("stopped");
     Ok(())
 }
 

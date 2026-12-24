@@ -7,6 +7,16 @@ use serde_json::json;
 
 pub type AppResult<T> = Result<T, AppError>;
 
+/// True if a statement failed on a foreign key. SQLite reports an
+/// `ON DELETE RESTRICT` violation with extended code 1811
+/// (SQLITE_CONSTRAINT_TRIGGER) rather than 787 (SQLITE_CONSTRAINT_FOREIGNKEY),
+/// which sqlx's `is_foreign_key_violation()` alone doesn't recognise.
+pub fn is_foreign_key_violation(e: &sqlx::Error) -> bool {
+    e.as_database_error().is_some_and(|db| {
+        db.is_foreign_key_violation() || db.message().contains("FOREIGN KEY constraint failed")
+    })
+}
+
 /// Every error a handler can return. Each variant maps to an HTTP status and
 /// a JSON body: `{"error": "<code>", "message": "<text>"}`.
 #[derive(Debug, thiserror::Error)]

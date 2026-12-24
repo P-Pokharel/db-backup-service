@@ -26,15 +26,38 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 ############################
 FROM debian:trixie-slim AS runtime
 
+# Newest major version of pg_dump from the PostgreSQL apt repository: pg_dump
+# can back up servers of its own version and older, never newer.
+ARG PG_CLIENT_VERSION=18
+# MongoDB Database Tools (mongodump) aren't packaged by Debian.
+# Versions: https://www.mongodb.com/try/download/database-tools
+ARG MONGO_TOOLS_VERSION=100.20.1
+ARG TARGETARCH
+
 # ca-certificates: for TLS to the databases being backed up.
+# mariadb-client: mariadb-dump, which also backs up MySQL servers.
 # sqlite3: handy for inspecting the DB inside the container (optional).
 RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates sqlite3 \
+ && apt-get install -y --no-install-recommends ca-certificates curl postgresql-common \
+ && /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y \
+ && apt-get install -y --no-install-recommends \
+        "postgresql-client-${PG_CLIENT_VERSION}" mariadb-client sqlite3 \
+ && case "${TARGETARCH:-amd64}" in \
+        amd64) mongo_platform=debian13-x86_64 ;; \
+        arm64) mongo_platform=ubuntu2404-arm64 ;; \
+        *) echo "unsupported architecture: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac \
+ && curl -fsSL -o /tmp/mongodb-tools.deb \
+        "https://fastdl.mongodb.org/tools/db/mongodb-database-tools-${mongo_platform}-${MONGO_TOOLS_VERSION}.deb" \
+ && apt-get install -y --no-install-recommends /tmp/mongodb-tools.deb \
+ && rm /tmp/mongodb-tools.deb \
+ && apt-get purge -y --auto-remove curl \
  && rm -rf /var/lib/apt/lists/*
 
 RUN useradd --system --uid 10001 --home-dir /app --shell /usr/sbin/nologin app \
- && mkdir -p /app/data \
- && chown -R app:app /app
+ && mkdir -p /app/data /app/backups \
+ && chown -R app:app /app \
+ && chmod 700 /app/backups
 
 WORKDIR /app
 COPY --from=builder /usr/local/bin/db_backup_service /usr/local/bin/db_backup_service
@@ -46,7 +69,11 @@ EXPOSE 8080
 # Absolute path (three slashes) so it doesn't depend on the working directory.
 ENV DATABASE_URL=sqlite:///app/data/app.db
 
-# The SQLite file lives here; mount a volume so it survives container rebuilds.
-VOLUME ["/app/data"]
+ENV BACKUP_DIR=/app/backups
+
+# The SQLite file and the encrypted backups live here; mount volumes so they
+# survive container rebuilds. Keep backups on different storage from the
+# databases they protect.
+VOLUME ["/app/data", "/app/backups"]
 
 CMD ["db_backup_service"]
